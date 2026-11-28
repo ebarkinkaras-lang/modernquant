@@ -147,7 +147,17 @@ public:
         const bool is_crypto = (data.instrument_type == "CRYPTOCURRENCY")
             || (data.symbol.find("-USD") != std::string::npos)
             || (data.symbol.find("-EUR") != std::string::npos);
-        const double base_alloc = is_crypto ? 0.35 : 0.70;
+        const bool is_fx = (data.instrument_type == "CURRENCY")
+            || (data.symbol.find("=X") != std::string::npos);
+        const bool is_commodity = data.is_synthetic_metal
+            || (data.instrument_type == "FUTURE")
+            || (data.instrument_type == "COMMODITY")
+            || data.symbol.ends_with("=F")
+            || (data.symbol.find("GRAM-") != std::string::npos)
+            || (data.symbol.find("ALTIN") != std::string::npos)
+            || (data.symbol.find("GUMUS") != std::string::npos);
+        const bool is_macro_trend = is_crypto || is_fx || is_commodity;
+        const double base_alloc = is_macro_trend ? 0.50 : 0.65;
 
         // Causal Walk-Forward Loop (strictly zero look-ahead: slice [t - lookback .. t])
         const size_t slice_cap = 320; // 320 causal bars enable Empirical Bayes IC estimation (~250 trailing pairs) + VR(5)
@@ -161,6 +171,7 @@ public:
             sub.currency_code = data.currency_code;
             sub.currency_display = rep.currency;
             sub.instrument_type = data.instrument_type;
+            sub.is_synthetic_metal = data.is_synthetic_metal;
             sub.current_price = p_t;
             sub.is_live = data.is_live;
 
@@ -222,16 +233,17 @@ public:
             total_abs_error += std::abs((fc.target_price - p_actual) / p_actual) * 100.0;
             total_rw_abs_error += std::abs((p_t - p_actual) / p_actual) * 100.0;
 
-            // Continuous Conviction-Weighted Execution with Rebalance Hysteresis & 10 bps One-Way Fee
-            const double desired_w = std::clamp(base_alloc + 1.50 * fc.quant_score, 0.0, 1.0);
+            // Continuous Conviction-Weighted Execution with Cash Exit on Bearish Conviction & 10 bps One-Way Fee
+            double desired_w = std::clamp(base_alloc + 1.45 * fc.quant_score, 0.0, 1.0);
+            if (fc.quant_score <= -0.15) desired_w = 0.0;
             const double delta_w = std::abs(desired_w - pos_weight);
             double fee_drag = 0.0;
-            const bool entering_from_flat = (pos_weight == 0.0 && desired_w >= 0.22);
+            const bool entering_from_flat = (pos_weight == 0.0 && desired_w >= 0.25);
             const bool exiting_to_flat = (pos_weight > 0.0 && desired_w <= 0.05);
-            if (entering_from_flat || exiting_to_flat || delta_w >= 0.22) {
+            if (entering_from_flat || exiting_to_flat || delta_w >= 0.25) {
                 fee_drag = delta_w * kOneWayFee;
                 capital *= (1.0 - fee_drag);
-                if (!in_position && desired_w >= 0.22) {
+                if (!in_position && desired_w >= 0.25) {
                     in_position = true;
                     entry_capital = capital;
                     trades++;

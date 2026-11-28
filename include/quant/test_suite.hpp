@@ -389,6 +389,31 @@ private:
                          std::format("Causal Bayesian IC learns synthetic cycle (Hit={:.1f}%, MAPE={:.2f}% <= RW {:.2f}%)",
                                      mr_rep.directional_accuracy_pct, mr_rep.mean_absolute_error_pct, mr_rep.random_walk_mape_pct));
 
+        // Deterministic commodity trend-breakdown test: 130d uptrend followed by 35d breakdown must predict bearish (NOT always-up)
+        RealTimeAssetData brk_asset;
+        brk_asset.symbol = "SYNTH_BRK";
+        brk_asset.currency_code = "TRY";
+        brk_asset.instrument_type = "FUTURE";
+        brk_asset.is_synthetic_metal = true;
+        brk_asset.is_live = true;
+        double brk_px = 4000.0;
+        for (int i = 0; i < 165; ++i) {
+            const double step_r = (i < 130) ? (0.0035 + 0.0020 * std::sin(i * 0.4))
+                                            : (-0.0055 + 0.0015 * std::sin(i * 0.4));
+            brk_px *= std::exp(step_r);
+            brk_asset.historical_prices.push_back(brk_px);
+            brk_asset.historical_opens.push_back(brk_px * 0.998);
+            brk_asset.historical_highs.push_back(brk_px * 1.006);
+            brk_asset.historical_lows.push_back(brk_px * 0.994);
+            brk_asset.historical_volumes.push_back(1000000.0);
+        }
+        brk_asset.current_price = brk_px;
+        LiveMarketDataClient::compute_analytics(brk_asset);
+        auto brk_fc = QuantForecastEngine::forecast_for_trading_days(brk_asset, 21);
+        ok &= check_cond(brk_fc.target_price < brk_fc.spot_price && brk_fc.quant_score <= -0.10,
+                         std::format("Commodity breakdown regime flips bearish (Target={:.2f} < Spot={:.2f}, Score={:+.2f})",
+                                     brk_fc.target_price, brk_fc.spot_price, brk_fc.quant_score));
+
         // Short-IPO & empty/invalid series graceful handling without NaN or zero-division
         RealTimeAssetData ipo_short;
         ipo_short.symbol = "NEWIPO.IS";
