@@ -760,13 +760,15 @@ static void compute_analytics(RealTimeAssetData &data) {
                   (data.annualized_volatility / std::sqrt(252.0)) * 1.25;
   }
 
+  const size_t lb52 = std::min<size_t>(252, data.historical_prices.size());
+  auto w52_begin = data.historical_prices.end() - static_cast<std::ptrdiff_t>(lb52);
   if (data.fifty_two_week_high <= 0.0) {
-    data.fifty_two_week_high = *std::max_element(data.historical_prices.begin(),
-                                                 data.historical_prices.end());
+    data.fifty_two_week_high =
+        *std::max_element(w52_begin, data.historical_prices.end());
   }
   if (data.fifty_two_week_low <= 0.0) {
-    data.fifty_two_week_low = *std::min_element(data.historical_prices.begin(),
-                                                data.historical_prices.end());
+    data.fifty_two_week_low =
+        *std::min_element(w52_begin, data.historical_prices.end());
   }
 }
 

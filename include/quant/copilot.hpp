@@ -218,9 +218,9 @@ public:
             }
 
             std::cout << pal.dim_rgb
-                      << I18n::tr("Canlı 6-aylık OHLCV kanalları ve TTM FAVÖK çarpanları taranıyor...",
-                                  "Scanning live 6-month OHLCV channels and TTM EBITDA multiples...",
-                                  "Live 6-Monats-OHLCV-Kanäle und TTM-EBITDA-Multiplikatoren werden gescannt...")
+                      << I18n::tr("Canlı 2-yıllık OHLCV kanalları ve TTM FAVÖK çarpanları taranıyor...",
+                                  "Scanning live 2-year OHLCV channels and TTM EBITDA multiples...",
+                                  "Live 2-Jahres-OHLCV-Kanäle und TTM-EBITDA-Multiplikatoren werden gescannt...")
                       << pal.reset_code << "\n";
 
             auto candidates = QuantOpportunityScanner::scan_market(scan_reg, client);
@@ -368,7 +368,7 @@ public:
             std::format("Live-Markt- & Fundamental-Engine wird für '{}' abgefragt...\n", found_ticker)
         );
 
-        auto data = client.fetch_asset_smart(found_ticker, "1y");
+        auto data = client.fetch_asset_smart(found_ticker, "2y");
         found_ticker = data.symbol;
 
         if (data.current_price <= 0.0) {
@@ -385,6 +385,7 @@ public:
         auto sent = NewsSentimentEngine::get_asset_sentiment(data.symbol, data.long_name, client);
         auto fund = FundamentalEngine::fetch_fundamentals(client, data);
         DataQualityDashboard::record_asset_quality(data, &fund);
+        DataQualityDashboard::record_news_fetch(data.symbol, sent.has_live_news, sent.headlines.size());
         TreasuryYieldCurveData yc;
         bool has_yc = false;
         if (fund.asset_class == AssetClassType::CommodityOrFuture || data.currency_code == "USD") {
@@ -395,7 +396,7 @@ public:
         // Render Multi-Horizon Forecast Matrix + Integrated FAVÖK / Fundamental (or Commodity Macro) Card!
         auto multi_forecast = QuantForecastEngine::generate_multi_horizon(
             data, sent.sentiment_score, sent.sentiment_label, sent.has_live_news,
-            &fund, has_yc ? &yc : nullptr
+            &fund, has_yc ? &yc : nullptr, &sent
         );
         QuantForecastEngine::render_forecast_matrix(multi_forecast);
 
@@ -425,7 +426,7 @@ public:
         if (custom_days > 0) {
             auto custom_res = QuantForecastEngine::forecast_for_days(
                 data, sent.sentiment_score, custom_days, custom_vade_label, sent.has_live_news,
-                &fund, has_yc ? &yc : nullptr
+                &fund, has_yc ? &yc : nullptr, &sent
             );
             std::string custom_hdr = I18n::tr(
                 std::format("║  🎯 TALEP ETTİĞİNİZ ÖZEL VADE TAHMİN KARTI: {}", custom_res.horizon_name),

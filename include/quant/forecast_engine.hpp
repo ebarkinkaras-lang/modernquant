@@ -284,7 +284,7 @@ public:
 
         // 7. Coherent Horizon Information Ratio Score (strictly sign-consistent with expected_return_pct)
         double ir_horizon = (vol_horizon > 1e-9) ? (mu_horizon / vol_horizon) : 0.0;
-        res.quant_score = std::clamp(std::tanh(4.5 * ir_horizon), -1.0, 1.0);
+        res.quant_score = std::clamp(std::tanh(4.0 * ir_horizon), -1.0, 1.0);
 
         // 8. 5-Tier Institutional Direction Classification & Rationale
         std::string fund_clause;
@@ -541,9 +541,9 @@ public:
         std::cout << pal.glow_rgb;
         std::cout << "╠══════════════════════════════════════════════════════════════════════════════╣\n";
         std::string rat_hdr = I18n::tr(
-            "║  🔍 VADELERE GÖRE AYRINTILI QUANT GEREKÇELERİ (252 İŞ GÜNÜ KALİBRASYONLU)",
-            "║  🔍 DETAILED QUANT RATIONALE BY HORIZON (252-TRADING-DAY CALIBRATED)",
-            "║  🔍 DETAILLIERTE QUANT-BEGRÜNDUNG NACH ZEITHORIZONT (252-HANDELSTAGE)"
+            "║  🔍 VADELERE GÖRE AYRINTILI QUANT GEREKÇELERİ (2-YILLIK KONFORMAL & BAYESYEN KALİBRASYON)",
+            "║  🔍 DETAILED QUANT RATIONALE BY HORIZON (2-YEAR CONFORMAL & BAYESIAN CALIBRATED)",
+            "║  🔍 DETAILLIERTE QUANT-BEGRÜNDUNG NACH HORIZONT (2-JAHRES-KONFORMAL & BAYES-KALIBRIERT)"
         );
         int rpad = std::max(0, 79 - ThemeEngine::utf8_visible_length(rat_hdr));
         std::cout << rat_hdr << std::string(static_cast<size_t>(rpad), ' ') << "║\n";
@@ -551,19 +551,31 @@ public:
         std::cout << pal.reset_code;
 
         for (const auto& h : multi.horizons) {
-            std::cout << std::format("   • {}{}{}: {}\n", pal.glow_rgb, h.horizon_name, pal.reset_code, h.rationale);
+            std::cout << std::format("   • {}{}{} [{:+.2f}]: {}\n", pal.glow_rgb, h.horizon_name, pal.reset_code, h.quant_score, h.rationale);
         }
         if (!multi.horizons.empty()) {
             const auto& h_ref = multi.horizons.front();
             std::cout << std::format("   • {}{}{}: Conf %{:.0f} │ Kuyruk Çarpanı {:.2f}x │ {}G %95 VaR: -%{:.2f} │ CVaR: -%{:.2f}\n",
                                      pal.glow_rgb,
-                                     I18n::tr("Silahian Ch.4/7 Risk & Asimetri", "Silahian Ch.4/7 Tail Risk", "Silahian Ch.4/7 Tail-Risiko"),
+                                     I18n::tr("Silahian Ch.4/7 Risk (1H)", "Silahian Ch.4/7 Risk (1W)", "Silahian Ch.4/7 Risiko (1W)"),
                                      pal.reset_code,
                                      h_ref.regime_confidence * 100.0,
                                      h_ref.downside_tail_mult,
                                      h_ref.trading_days,
                                      h_ref.var_95_pct,
                                      h_ref.cvar_95_pct);
+            if (multi.horizons.size() >= 2) {
+                const auto& h_1m = multi.horizons[1];
+                std::cout << std::format("   • {}{}{}: Conf %{:.0f} │ Kuyruk Çarpanı {:.2f}x │ {}G %95 VaR: -%{:.2f} │ CVaR: -%{:.2f}\n",
+                                         pal.glow_rgb,
+                                         I18n::tr("Silahian Ch.4/7 Risk (1A)", "Silahian Ch.4/7 Risk (1M)", "Silahian Ch.4/7 Risiko (1M)"),
+                                         pal.reset_code,
+                                         h_1m.regime_confidence * 100.0,
+                                         h_1m.downside_tail_mult,
+                                         h_1m.trading_days,
+                                         h_1m.var_95_pct,
+                                         h_1m.cvar_95_pct);
+            }
         }
 
         std::cout << pal.glow_rgb;
@@ -632,6 +644,10 @@ private:
         std::vector<double> sig_rev_med;    // Medium-horizon mean-reversion pillar
         std::vector<double> struct_trend;   // Slow structural trend state (SMA50, SMA20/50, r20)
         std::vector<double> vr_score;       // Multi-lag Lo-MacKinlay Variance Ratio VR(5)/VR(10) tilt
+        std::vector<double> dd60;           // Vol-normalized log drawdown from trailing 60-bar peak
+        std::vector<double> lt_trend;       // Causal secular trend anchor (150-bar SMA & 120-bar trend)
+        std::vector<double> fast_trend;     // Fast trend component (20d ret, 50d SMA, 60d drawdown)
+        std::vector<double> slow_trend;     // Slow multi-scale TSMOM (60d/120d ret & 150d SMA)
     };
 
     /// Extracts strictly causal per-bar technical indicators and volatility without future leakage.
@@ -660,6 +676,10 @@ private:
         f.sig_rev_med.assign(n, 0.0);
         f.struct_trend.assign(n, 0.0);
         f.vr_score.assign(n, 0.0);
+        f.dd60.assign(n, 0.0);
+        f.lt_trend.assign(n, 0.0);
+        f.fast_trend.assign(n, 0.0);
+        f.slow_trend.assign(n, 0.0);
         if (n < 25) return f;
 
         std::vector<double> lr1(n, 0.0), rsi(n, 50.0), clv(n, 0.0);
@@ -680,7 +700,7 @@ private:
                     const double co = (has_open && O[i] > 0.0) ? std::log(P[i] / O[i]) : 0.0;
                     const double gk = std::max(0.0, 0.5 * hl * hl - gk_coeff * co * co);
                     if (gk > 0.0) {
-                        v_bar = 0.65 * v_bar + 0.35 * gk;
+                        v_bar = 0.70 * v_bar + 0.30 * std::max(gk, 0.75 * v_bar);
                     }
                 }
                 if (i == 1) {
@@ -772,6 +792,31 @@ private:
                                - 0.10 * f.clv3[i] - 0.05 * f.flow10[i];
             f.sig_rev_med[i]   = 0.30 * f.rev10[i] + 0.40 * rev20 + 0.30 * f.rsi_rev[i];
             f.struct_trend[i]  = std::tanh(0.40 * ma50_dist + 0.35 * ma_cross + 0.25 * r20);
+
+            double pk60 = P[i];
+            for (size_t j = i + 1 - lb60; j <= i; ++j) {
+                if (P[j] > pk60) pk60 = P[j];
+            }
+            f.dd60[i] = (P[i] > 0.0 && pk60 > 0.0) ? (std::log(P[i] / pk60) / (sd * std::sqrt(20.0))) : 0.0;
+
+            const double r60_raw = (P[i] > 0.0 && P[i - lb60] > 0.0)
+                ? (std::log(P[i] / P[i - lb60]) / (sd * std::sqrt(static_cast<double>(lb60))))
+                : 0.0;
+            const size_t lb120 = std::min<size_t>(120, i);
+            const double r120_raw = (P[i] > 0.0 && P[i - lb120] > 0.0)
+                ? (std::log(P[i] / P[i - lb120]) / (sd * std::sqrt(static_cast<double>(lb120))))
+                : 0.0;
+            const size_t lb150 = std::min<size_t>(150, i + 1);
+            double sum150 = 0.0;
+            for (size_t j = i + 1 - lb150; j <= i; ++j) sum150 += P[j];
+            const double sma150 = sum150 / static_cast<double>(lb150);
+            const double ma150_dist = (P[i] > 0.0 && sma150 > 0.0)
+                ? (std::log(P[i] / sma150) / (sd * std::sqrt(50.0)))
+                : 0.0;
+
+            f.fast_trend[i] = std::tanh(0.45 * r20 + 0.35 * ma50_dist + 0.20 * f.dd60[i]);
+            f.slow_trend[i] = std::tanh(0.35 * r60_raw + 0.30 * r120_raw + 0.35 * ma150_dist);
+            f.lt_trend[i] = f.slow_trend[i];
 
             // Multi-lag causal Lo-MacKinlay Variance Ratio VR(5) & VR(10)
             const size_t lb_vr = std::min<size_t>(140, i);
@@ -889,11 +934,25 @@ private:
         }
 
         const auto fb = extract_causal_features_(P, O, H, L, V);
+        const bool is_macro_trend = is_crypto || is_fx || is_commodity;
         const int h = std::max(1, trading_days);
         const double td = static_cast<double>(h);
         const double w_short = std::exp(-std::max(0.0, td - 5.0) / 10.0);
         auto rev_at = [&](size_t s) -> double {
             return w_short * fb.sig_rev_short[s] + (1.0 - w_short) * fb.sig_rev_med[s];
+        };
+        auto mom_at = [&](size_t s) -> double {
+            const double ft = fb.fast_trend[s];
+            const double st = fb.slow_trend[s];
+            if (is_macro_trend) {
+                double sm = 0.55 * ft + 0.45 * st;
+                if (ft < -0.25 && fb.dd60[s] < -1.0) sm = std::min(sm, ft);
+                return sm;
+            }
+            const double w_slow = 0.35 * w_short + 0.72 * (1.0 - w_short);
+            double sm = (1.0 - w_slow) * ft + w_slow * st;
+            if (st < -0.15 && ft < 0.0) sm = std::min(sm, -0.35);
+            return sm;
         };
 
         const double raw_vol_h = fb.sig_d[t] * std::sqrt(td);
@@ -927,7 +986,7 @@ private:
                 if (z_raw < 0.0) neg_res_w.emplace_back(std::min(-z_raw, 3.5), w_vol);
                 else pos_res_w.emplace_back(std::min(z_raw, 3.5), w_vol);
 
-                const double f0 = fb.sig_mom[s];
+                const double f0 = mom_at(s);
                 const double f1 = rev_at(s);
                 sw += w_ic;
                 sy += w_ic * z_cl;
@@ -937,7 +996,7 @@ private:
             }
         }
 
-        // 1. Causal Conformal 68.27% Quantile Band Calibration
+        // 1. Causal Conformal 68.27% Quantile Band Calibration + Black/Heston Breakdown Leverage
         double vol_scale = 1.0;
         double bull_extra = 0.98;
         double bear_extra = 1.02;
@@ -950,36 +1009,34 @@ private:
                 const double q_neg = weighted_quantile_(neg_res_w, 0.6827);
                 const double q_pos = weighted_quantile_(pos_res_w, 0.6827);
                 const double tot_q = std::max(0.2, 0.5 * (q_neg + q_pos));
-                bear_extra = std::clamp(1.0 + 0.35 * (q_neg - q_pos) / tot_q, 0.92, 1.22);
-                bull_extra = std::clamp(1.0 - 0.30 * (q_neg - q_pos) / tot_q, 0.85, 1.12);
+                bear_extra = std::clamp(1.0 + 0.35 * (q_neg - q_pos) / tot_q, 0.92, 1.24);
+                bull_extra = std::clamp(1.0 - 0.30 * (q_neg - q_pos) / tot_q, 0.85, 1.14);
             }
+        }
+        if (fb.struct_trend[t] < -0.15 && fb.dd60[t] < -0.8) {
+            const double stress = std::min(1.0, (-fb.struct_trend[t] - 0.15) * 1.2 + (-fb.dd60[t] - 0.8) * 0.25);
+            bear_extra = std::min(1.42, bear_extra * (1.0 + 0.22 * stress));
+            bull_extra = std::max(0.80, bull_extra * (1.0 - 0.12 * stress));
+        } else if (fb.struct_trend[t] > 0.20) {
+            bull_extra = std::min(1.20, bull_extra * 1.05);
+            bear_extra = std::max(0.86, bear_extra * 0.95);
         }
         out.has_calibrated_vol = true;
         out.calibrated_vol_horizon = raw_vol_h * vol_scale;
         out.bull_band_mult = bull_extra;
         out.bear_band_mult = bear_extra;
 
-        // 2. Economic Priors + Non-Negative Harvey-Liu Empirical Bayes for Momentum (k=0) & Reversion (k=1)
-        const bool is_macro_trend = is_crypto || is_fx || is_commodity;
-        const double vr_tilt = 0.06 * fb.vr_score[t];
-        double prior_mom = 0.0, prior_rev = 0.0;
-        if (is_macro_trend) {
-            prior_mom = std::max(0.0, (0.06 * w_short + 0.12 * (1.0 - w_short)) + vr_tilt);
-            prior_rev = std::max(0.0, (0.02 * w_short) - vr_tilt);
-        } else {
-            prior_mom = std::max(0.0, (0.02 * w_short + 0.04 * (1.0 - w_short)) + vr_tilt);
-            prior_rev = std::max(0.0, (0.07 * w_short + 0.02 * (1.0 - w_short)) - vr_tilt);
-        }
+        // 2. Economic Priors + Harvey-Liu Empirical Bayes with Causal TSMOM Floor
+        const double vr_tilt = 0.04 * fb.vr_score[t];
+        const double prior_mom = std::max(0.0, (0.06 * w_short + 0.14 * (1.0 - w_short)) + vr_tilt);
+        const double prior_rev = std::max(0.0, (0.06 * w_short + 0.015 * (1.0 - w_short)) - vr_tilt);
 
         const double priors[2] = {prior_mom, prior_rev};
-        const double f_now[2] = {fb.sig_mom[t], rev_at(t)};
+        const double mom_now = mom_at(t);
+        const double f_now[2] = {mom_now, rev_at(t)};
         double post_ic[2] = {prior_mom, prior_rev};
         double w_js_arr[2] = {0.0, 0.0};
         double emp_ic_arr[2] = {0.0, 0.0};
-        double z_now[2] = {
-            std::clamp(f_now[0] * 1.8, -2.2, 2.2),
-            std::clamp(f_now[1] * 1.8, -2.2, 2.2)
-        };
         double shrunk_drift = 0.0;
 
         if (sw >= 12.0) {
@@ -996,53 +1053,43 @@ private:
                 const double t_stat = emp_ic * std::sqrt(std::max(1.0, n_eff - 2.0));
                 const double w_js = (t_stat * t_stat) / (t_stat * t_stat + 4.5);
                 w_js_arr[k] = w_js;
-                post_ic[k] = std::clamp(w_js * emp_ic + (1.0 - w_js) * priors[k], 0.0, 0.45);
-                const double sd_x = std::sqrt(vx);
-                const double center = (k == 1) ? (0.25 * mx) : 0.0;
-                z_now[k] = std::clamp((f_now[k] - center) / std::max(0.22, sd_x), -2.2, 2.2);
+                const double floor_k = (k == 0) ? (0.55 * priors[0]) : 0.0;
+                post_ic[k] = std::clamp(w_js * emp_ic + (1.0 - w_js) * priors[k], floor_k, 0.45);
             }
 
             // 3. Regime-Conditioned Causal Drift
             const double base_rp = (is_crypto || is_fx)
                 ? 0.0
-                : ((is_commodity ? 0.030 : 0.075) * std::pow(td / 21.0, 0.35));
+                : ((is_commodity ? 0.025 : 0.055) * std::pow(td / 21.0, 0.35));
             const double drift_w = n_eff / (n_eff + 22.0);
-            double raw_drift = drift_w * std::clamp(my * 0.32, -0.14, 0.18) + (1.0 - drift_w) * base_rp;
+            double raw_drift = drift_w * std::clamp(my * 0.28, -0.14, 0.16) + (1.0 - drift_w) * base_rp;
 
-            const double gate_thresh = is_macro_trend ? -0.10 : -0.45;
-            const double gate_width  = is_macro_trend ?  0.22 :  0.40;
-            if (raw_drift > 0.0 && fb.struct_trend[t] < gate_thresh) {
-                const double gate = std::max(0.0, 1.0 + (fb.struct_trend[t] - gate_thresh) / gate_width);
-                raw_drift *= gate;
-            } else if (raw_drift < 0.0 && fb.struct_trend[t] > -gate_thresh) {
-                const double gate = std::max(0.0, 1.0 - (fb.struct_trend[t] + gate_thresh) / gate_width);
-                raw_drift *= gate;
+            if (raw_drift > 0.0 && mom_now < -0.05) {
+                raw_drift *= std::max(0.0, 1.0 + (mom_now + 0.05) / 0.18);
+            } else if (raw_drift < 0.0 && mom_now > 0.15) {
+                raw_drift *= std::max(0.0, 1.0 - (mom_now - 0.15) / 0.25);
             }
             shrunk_drift = raw_drift;
         } else {
-            if (!is_crypto && !is_fx && fb.struct_trend[t] > -0.25) {
+            if (!is_crypto && !is_fx && mom_now > -0.15) {
                 shrunk_drift = (is_commodity ? 0.025 : 0.055) * std::pow(td / 21.0, 0.35);
             }
         }
 
-        // 4. State-Dependent Orthogonal BMA Signal Combination
-        double mom_term = post_ic[0] * z_now[0];
-        double rev_term = post_ic[1] * z_now[1];
+        // 4. Orthogonal Multi-Scale TSMOM + Proven-MR Signal Combination
+        const double rev_proven = (emp_ic_arr[1] > 0.22 && emp_ic_arr[1] > emp_ic_arr[0] + 0.10) ? w_js_arr[1] : 0.0;
+        const double mom_proven = (emp_ic_arr[0] > 0.15 && emp_ic_arr[0] > emp_ic_arr[1] + 0.05) ? w_js_arr[0] : 0.0;
 
-        const double rev_proven = (emp_ic_arr[1] > 0.25 && post_ic[1] > post_ic[0] + 0.05) ? w_js_arr[1] : 0.0;
-        const double mom_proven = (emp_ic_arr[0] > 0.15 && post_ic[0] > post_ic[1] + 0.03) ? w_js_arr[0] : 0.0;
+        double mom_term = post_ic[0] * (1.8 * mom_now);
+        const double rev_gate = (w_short < 0.5) ? (0.15 + 0.85 * rev_proven) : (0.45 + 0.55 * rev_proven);
+        double rev_term = post_ic[1] * (1.6 * f_now[1]) * rev_gate;
 
-        // Rule A: Don't short an active uptrend on mere overbought RSI/rev unless MR is causally proven
-        if (rev_term < 0.0 && fb.struct_trend[t] > -0.15) {
-            rev_term *= (0.20 + 0.80 * rev_proven);
+        // Guard against catching falling knives in bear trends or shorting active uptrends
+        if (rev_term > 0.0 && mom_now < -0.15) {
+            rev_term *= (0.10 + 0.90 * rev_proven);
         }
-        // Rule B: Don't catch a falling knife during active structural breakdown unless MR is causally proven
-        if (rev_term > 0.0 && fb.struct_trend[t] < -0.15 && fb.sig_mom[t] < -0.12) {
-            rev_term *= (0.20 + 0.80 * rev_proven);
-        }
-        // Rule C: Equities in routine pullbacks above SMA50 dampen noisy negative momentum; genuine breakdown keeps full power
-        if (!is_macro_trend && mom_term < 0.0 && fb.struct_trend[t] > -0.30) {
-            mom_term *= 0.35;
+        if (rev_term < 0.0 && mom_now > 0.10) {
+            rev_term *= (0.15 + 0.85 * rev_proven);
         }
 
         double sig_term = 0.0;
@@ -1050,20 +1097,17 @@ private:
         if (ic_sum > 1e-6) {
             const double wm = post_ic[0] / ic_sum;
             const double wr = post_ic[1] / ic_sum;
-            sig_term = wm * mom_term + wr * rev_term;
-            const double proven_skill = std::max(rev_proven, mom_proven);
-            const double eff_scale = 0.50 + 0.45 * proven_skill;
-            sig_term *= eff_scale;
+            sig_term = (wm * mom_term + wr * rev_term) * (0.65 + 0.35 * std::max(rev_proven, mom_proven));
         }
 
         // 5. Volatility-spike breakdown risk adjustment
         double v_pen = 0.0;
-        if (fb.vsp[t] > 0.15 && fb.struct_trend[t] < -0.10) {
-            v_pen = -0.09 * (fb.vsp[t] - 0.15);
+        if (fb.vsp[t] > 0.15 && mom_now < -0.10) {
+            v_pen = -0.08 * (fb.vsp[t] - 0.15);
         }
 
         const double mu_z = std::clamp(shrunk_drift + sig_term + v_pen, -0.55, 0.55);
-        out.raw_tech_signal = std::clamp(std::tanh(4.5 * mu_z), -1.0, 1.0);
+        out.raw_tech_signal = std::clamp(std::tanh(4.0 * mu_z), -1.0, 1.0);
         // Scale back by 0.42 so forecast_for_trading_days' `0.42 * total_z` yields the calibrated horizon IR `mu_z`
         out.alpha_z = mu_z / 0.42;
         return out;

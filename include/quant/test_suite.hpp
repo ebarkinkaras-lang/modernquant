@@ -454,9 +454,14 @@ private:
             }
             if (c.fundamentals.has_ebitda && std::isfinite(c.fundamentals.ev_to_ebitda)) {
                 ++favok_populated;
-                // Ensure USD/EUR-reporting BIST exporters (THYAO, ENKAI, TAVHL) NEVER suffer from 200x+ FX mismatch!
-                if (c.symbol == "THYAO.IS" || c.symbol == "ENKAI.IS" || c.symbol == "TAVHL.IS") {
+                // Ensure USD/EUR-reporting BIST exporters (THYAO, ENKAI, TAVHL) NEVER suffer FX mismatch
+                // and BIST corporates (TUPRS) never suffer 100x Kurus/share-unit distortion!
+                if (c.symbol == "THYAO.IS" || c.symbol == "ENKAI.IS" || c.symbol == "TAVHL.IS" || c.symbol == "TUPRS.IS") {
                     if (c.fundamentals.ev_to_ebitda <= 0.5 || c.fundamentals.ev_to_ebitda >= 30.0) {
+                        multi_currency_favok_sane = false;
+                    }
+                    if (c.symbol == "TUPRS.IS" &&
+                        (!std::isfinite(c.fundamentals.pb_ratio) || c.fundamentals.pb_ratio <= 0.1 || c.fundamentals.pb_ratio >= 20.0)) {
                         multi_currency_favok_sane = false;
                     }
                 }
@@ -536,10 +541,39 @@ private:
             cand_neutral.category != AlphaCategory::CrowdedTradeWarning &&
                 cand_shock.category == AlphaCategory::CrowdedTradeWarning &&
                 cand_shock.composite_alpha_score < cand_neutral.composite_alpha_score - 1.5 &&
-                cand_shock.target_price < cand_neutral.target_price,
-            std::format("Sticky Event-Shock Veto downgrades setup & cuts score ({:+.2f} -> {:+.2f}) and target ({:.2f} -> {:.2f})",
+                cand_shock.target_price < cand_neutral.target_price &&
+                cand_neutral.forecast_21d_target > 0.0 &&
+                std::isfinite(cand_neutral.forecast_21d_score) &&
+                cand_shock.forecast_21d_score < cand_neutral.forecast_21d_score,
+            std::format("Sticky Event-Shock Veto downgrades setup & cuts score ({:+.2f} -> {:+.2f}), target ({:.2f} -> {:.2f}), and 21d fc ({:+.2f} -> {:+.2f})",
                         cand_neutral.composite_alpha_score, cand_shock.composite_alpha_score,
-                        cand_neutral.target_price, cand_shock.target_price));
+                        cand_neutral.target_price, cand_shock.target_price,
+                        cand_neutral.forecast_21d_score, cand_shock.forecast_21d_score));
+
+        // Synthetic 160-bar smooth momentum-regime equity must learn positive causal Time-IC (not negative reversal penalty)
+        RealTimeAssetData trend_synth;
+        trend_synth.symbol = "TREND.IS";
+        trend_synth.is_live = false;
+        double tr_px = 100.0;
+        for (int i = 0; i < 160; ++i) {
+            double r = 0.0022 + 0.0020 * std::sin(static_cast<double>(i) * 0.09);
+            tr_px *= std::exp(r);
+            trend_synth.historical_prices.push_back(tr_px);
+            trend_synth.historical_highs.push_back(tr_px * 1.012);
+            trend_synth.historical_lows.push_back(tr_px * 0.988);
+            trend_synth.historical_volumes.push_back(1500000.0 * (1.0 + 0.25 * std::sin(static_cast<double>(i) * 0.09)));
+        }
+        trend_synth.current_price = trend_synth.historical_prices.back();
+        LiveMarketDataClient::compute_analytics(trend_synth);
+        auto cand_trend = QuantOpportunityScanner::evaluate_candidate(
+            "TREND.IS", "Trend Momentum A.S.", "Teknoloji", "BIST", "TL",
+            trend_synth, empty_fund, 1.5, nullptr);
+        ok &= check_cond(
+            cand_trend.predictability_samples >= 80 && cand_trend.predictability_ic >= 0.0,
+            std::format("Regime-adaptive causal Time-IC stays non-negative on momentum regime (IC={:+.3f}, Hit={:.1f}%, n={})",
+                        cand_trend.predictability_ic,
+                        cand_trend.predictability_hit_rate * 100.0,
+                        cand_trend.predictability_samples));
 
         return ok;
     }

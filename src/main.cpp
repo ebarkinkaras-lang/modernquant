@@ -238,12 +238,12 @@ void run_forecast_interactive(LiveMarketDataClient& client) {
     if (sym.empty()) sym = "THYAO.IS";
     sym = LiveMarketDataClient::normalize_symbol(sym);
 
-    std::cout << I18n::tr(std::format("Canlı 1-yıllık OHLCV, haber akışı ve TTM FAVÖK/bilanço verileri çekiliyor ({})... ", sym),
-                          std::format("Fetching live 1-year OHLCV, news & TTM EBITDA/fundamentals ({})... ", sym),
-                          std::format("Live 1-Jahres-OHLCV, News & TTM-EBITDA werden geladen ({})... ", sym))
+    std::cout << I18n::tr(std::format("Canlı 2-yıllık OHLCV, haber akışı ve TTM FAVÖK/bilanço verileri çekiliyor ({})... ", sym),
+                          std::format("Fetching live 2-year OHLCV, news & TTM EBITDA/fundamentals ({})... ", sym),
+                          std::format("Live 2-Jahres-OHLCV, News & TTM-EBITDA werden geladen ({})... ", sym))
               << std::flush;
 
-    auto data = client.fetch_asset_smart(sym, "1y");
+    auto data = client.fetch_asset_smart(sym, "2y");
     sym = data.symbol;
 
     if (data.current_price <= 0.0) {
@@ -552,9 +552,9 @@ void run_backtest_interactive(LiveMarketDataClient& client) {
             std::format("\nScanning 2-year historical rolling windows and running exact out-of-sample validation for '{}'...\n", sym),
             std::format("\n2-Jahres-Vergangenheitsfenster werden für '{}' out-of-sample validiert...\n", sym)
         );
-        auto snap = client.fetch_asset_smart(sym, "6mo");
+        auto snap = client.fetch_asset_smart(sym, "2y");
         sym = snap.symbol;
-        auto rep = ForecastBacktestEngine::run_walk_forward_backtest(client, sym, horizon, "2y");
+        auto rep = ForecastBacktestEngine::evaluate_on_asset_data(snap, horizon, "2y");
         ForecastBacktestEngine::render_backtest_report(rep);
         if (snap.current_price > 0.0) {
             auto fund = FundamentalEngine::fetch_fundamentals(client, snap);

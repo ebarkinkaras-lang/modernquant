@@ -1,6 +1,7 @@
 #pragma once
 
 #include "data_quality.hpp"
+#include "forecast_engine.hpp"
 #include "fundamentals.hpp"
 #include "i18n.hpp"
 #include "live_market_data.hpp"
@@ -76,6 +77,13 @@ struct AlphaCandidate {
   double predictability_hit_rate{0.5};
   int predictability_samples{0};
 
+  // Unified 1M (21-Trading-Day) Causal Forecast Engine Alignment
+  double forecast_21d_target{0.0};
+  double forecast_21d_ret_pct{0.0};
+  double forecast_21d_score{0.0};
+  double forecast_21d_bear{0.0};
+  double forecast_21d_bull{0.0};
+
   // Integrated Institutional Fundamental & FAVÖK Profile
   FundamentalProfile fundamentals;
 
@@ -122,7 +130,7 @@ public:
     return evaluate_asset_(asset, data, fund, bench_ret_20d, sent);
   }
 
-  // Scans the target region using 6-month synchronized OHLCV + Benchmark
+  // Scans the target region using 2-year synchronized OHLCV + Benchmark
   // Relative Strength + Live FAVÖK/Fundamentals + Sticky Sentiment + Time-IC
   static std::vector<AlphaCandidate>
   scan_market(const std::string &region, LiveMarketDataClient &client,
@@ -137,7 +145,7 @@ public:
       bench_sym = "^GSPC";
 
     double bench_ret_20d = 0.0;
-    auto bench = client.fetch_asset(bench_sym, "6mo");
+    auto bench = client.fetch_asset(bench_sym, "2y");
     if (bench.is_live && bench.historical_prices.size() >= 21) {
       double old_b =
           bench.historical_prices[bench.historical_prices.size() - 21];
@@ -172,7 +180,7 @@ public:
             break;
 
           const auto &item = universe[idx];
-          auto data = client.fetch_asset(item.symbol, "6mo");
+          auto data = client.fetch_asset(item.symbol, "2y");
           if (data.current_price <= 0.0 && !data.historical_prices.empty()) {
             data.current_price = data.historical_prices.back();
           }
@@ -311,20 +319,19 @@ public:
     std::cout << pal.reset_code;
     std::cout << pal.dim_rgb
               << I18n::tr(
-                     "  METODOLOJİ: 6-aylık senkronize OHLCV kanal "
+                     "  METODOLOJİ: 2-yıllık senkronize OHLCV kanal "
                      "destek/dirençleri, gerçek 14-günlük ATR, kurumsal hacim\n"
-                     "  akümülasyonu ve kur-uyumlu TTM FAVÖK (FD/FAVÖK, Net "
-                     "Borç/FAVÖK, ROE) verileri birleştirilerek\n"
-                     "  her varlığa özgü veri-tabanlı (sabit katsayısız) "
-                     "Risk/Kazanç asimetrisi hesaplanır.\n",
-                     "  METHODOLOGY: Combines 6-month OHLCV structural "
+                     "  akümülasyonu, kur-uyumlu TTM FAVÖK ve QuantForecastEngine "
+                     "(1A Konformal/Bayesyen) tahmini\n"
+                     "  birleştirilerek her varlığa özgü Risk/Kazanç asimetrisi "
+                     "hesaplanır.\n",
+                     "  METHODOLOGY: Combines 2-year OHLCV structural "
                      "channels, true 14-day ATR, institutional volume flow,\n"
-                     "  and FX-aligned TTM EBITDA (EV/EBITDA, Net Debt/EBITDA, "
-                     "ROE) to compute asset-specific asymmetry.\n",
-                     "  METHODIK: Kombiniert 6-Monats-OHLCV-Kanäle, echten "
-                     "14-Tage-ATR, institutionellen Volumenfluss\n"
-                     "  und währungsbereinigtes TTM-EBITDA (EV/EBITDA, "
-                     "Nettoschuld/EBITDA, ROE).\n")
+                     "  FX-aligned TTM EBITDA, and QuantForecastEngine (1M "
+                     "Conformal/Bayesian) into asset-specific asymmetry.\n",
+                     "  METHODIK: Kombiniert 2-Jahres-OHLCV-Kanäle, echten "
+                     "14-Tage-ATR, institutionellen Volumenfluss,\n"
+                     "  TTM-EBITDA und QuantForecastEngine (1M-Konformal/Bayes).\n")
               << pal.reset_code;
     std::cout << pal.glow_rgb
               << "╟────────────────────────────────────────────────────────────"
@@ -534,6 +541,19 @@ public:
           I18n::tr("Kâr Potansiyeli", "Upside Potential", "Gewinnpotenzial"),
           c.upside_potential_pct);
 
+      if (c.forecast_21d_target > 0.0) {
+        std::string fc_col = (c.forecast_21d_score >= 0.10)
+                                 ? pal.green_rgb
+                                 : (c.forecast_21d_score <= -0.10 ? pal.red_rgb
+                                                                  : pal.glow_rgb);
+        std::cout << std::format(
+            "│  • {:<18}: {}{:.2f} {} ({:+.1f}%, Skor {:+.2f}){} │ ±1σ [{:.2f} .. {:.2f}]\n",
+            I18n::tr("1A Quant Tahmin", "1M Quant Forecast", "1M Quant-Prognose"),
+            fc_col, c.forecast_21d_target, c.currency, c.forecast_21d_ret_pct,
+            c.forecast_21d_score, pal.reset_code, c.forecast_21d_bear,
+            c.forecast_21d_bull);
+      }
+
       std::cout << std::format("│  • {:<18}: {}\n",
                                I18n::tr("Akıllı Para İzi",
                                         "Smart Money Footprint",
@@ -697,10 +717,34 @@ private:
     signals.reserve(max_t - lookback);
     fwd_rets.reserve(max_t - lookback);
 
+    std::vector<double> sig_rev_by_t(p.size(), 0.0);
+    std::vector<double> sig_mom_by_t(p.size(), 0.0);
+    std::vector<char> valid_by_t(p.size(), 0);
+    constexpr double decay = 0.96;
+    double ewma_yr = 0.0, ewma_r2 = 0.0;
+    double ewma_ym = 0.0, ewma_m2 = 0.0;
+    double ewma_y2 = 0.0;
+    int n_res = 0;
+
     int hits = 0;
     int nz_hits = 0;
 
     for (size_t t = lookback; t < max_t; ++t) {
+      if (t >= lookback + horizon) {
+        const size_t s = t - horizon;
+        if (valid_by_t[s] && p[s] > 0.0 && p[t] > 0.0) {
+          const double y_res = std::log(p[t] / p[s]);
+          const double sr = sig_rev_by_t[s];
+          const double sm = sig_mom_by_t[s];
+          ewma_yr = decay * ewma_yr + (1.0 - decay) * (sr * y_res);
+          ewma_r2 = decay * ewma_r2 + (1.0 - decay) * (sr * sr);
+          ewma_ym = decay * ewma_ym + (1.0 - decay) * (sm * y_res);
+          ewma_m2 = decay * ewma_m2 + (1.0 - decay) * (sm * sm);
+          ewma_y2 = decay * ewma_y2 + (1.0 - decay) * (y_res * y_res);
+          ++n_res;
+        }
+      }
+
       if (p[t] <= 0.0 || p[t + horizon] <= 0.0 || p[t - horizon] <= 0.0)
         continue;
 
@@ -734,8 +778,26 @@ private:
         }
       }
 
-      const double sig_t = -0.55 * std::tanh(0.8 * z_rev) -
-                           0.25 * std::tanh(10.0 * ret5_past) + 0.30 * flow10;
+      const double sig_rev_t = -0.55 * std::tanh(0.8 * z_rev) -
+                               0.25 * std::tanh(10.0 * ret5_past) + 0.30 * flow10;
+      const double sig_mom_t = +0.45 * std::tanh(0.7 * z_rev) +
+                               0.35 * std::tanh(8.0 * ret5_past) + 0.20 * flow10;
+      sig_rev_by_t[t] = sig_rev_t;
+      sig_mom_by_t[t] = sig_mom_t;
+      valid_by_t[t] = 1;
+
+      double w_mom_t = 0.0;
+      if (n_res >= 10) {
+        const double shrink =
+            static_cast<double>(n_res) / (static_cast<double>(n_res) + 12.0);
+        const double skill_rev =
+            shrink * (ewma_yr / std::sqrt(std::max(ewma_r2 * ewma_y2, 1e-12)));
+        const double skill_mom =
+            shrink * (ewma_ym / std::sqrt(std::max(ewma_m2 * ewma_y2, 1e-12)));
+        w_mom_t = 1.0 / (1.0 + std::exp(-6.0 * (skill_mom - skill_rev)));
+      }
+
+      const double sig_t = (1.0 - w_mom_t) * sig_rev_t + w_mom_t * sig_mom_t;
       const double fwd_ret = std::log(p[t + horizon] / p[t]);
 
       signals.push_back(sig_t);
@@ -833,6 +895,16 @@ private:
     c.predictability_ic = pred_stats.spearman_ic;
     c.predictability_hit_rate = pred_stats.hit_rate;
     c.predictability_samples = pred_stats.samples;
+
+    // Unified 1M (21-Trading-Day) Causal QuantForecastEngine Signal
+    auto fc_21d = QuantForecastEngine::forecast_for_trading_days(
+        data, 21, sent ? sent->sentiment_score : 0.0,
+        sent ? sent->has_live_news : false, &fund, "", 0, nullptr, sent);
+    c.forecast_21d_target = fc_21d.target_price;
+    c.forecast_21d_ret_pct = fc_21d.expected_return_pct;
+    c.forecast_21d_score = fc_21d.quant_score;
+    c.forecast_21d_bear = fc_21d.bear_support;
+    c.forecast_21d_bull = fc_21d.bull_target;
 
     // 1. 20-Trading-Day (~1 Month) Return & Benchmark Relative Strength
     if (p.size() >= 21) {
@@ -969,9 +1041,12 @@ private:
       }
     }
 
+    double fc_headroom_mult =
+        std::clamp(1.0 + 0.35 * c.forecast_21d_score, 0.55, 1.30);
+
     double raw_upside_dist =
         (0.40 * channel_room + 0.60 * vol_projection) * fund_headroom_mult *
-        sent_headroom_mult * ic_headroom_mult;
+        sent_headroom_mult * ic_headroom_mult * fc_headroom_mult;
 
     // 7. Categorization & Genuine Asset-Specific R:R
     bool is_crowded = (c.crowdedness_pct >= 64.0 ||
@@ -979,7 +1054,8 @@ private:
                        c.vwap_dist_pct >= 13.5);
     bool is_falling_knife =
         (c.institutional_flow < -0.18 && c.rel_strength_20d_pct < -5.0) ||
-        (heavy_debt_warning && c.institutional_flow < -0.05);
+        (heavy_debt_warning && c.institutional_flow < -0.05) ||
+        (c.forecast_21d_score <= -0.25 && c.institutional_flow < 0.0);
 
     if (has_neg_shock) {
       c.category = AlphaCategory::CrowdedTradeWarning;
@@ -1112,7 +1188,7 @@ private:
     c.composite_alpha_score =
         (0.60 * c.asymmetry_ratio) + (0.35 * c.net_asymmetry_ratio) +
         (0.80 * fund_score) + (0.40 * c.institutional_flow) +
-        sent_component + ic_component;
+        (0.55 * c.forecast_21d_score) + sent_component + ic_component;
 
     // Build Rich Diagnosis & Tactical Action referencing actual flow + FAVÖK
     // quality + Sticky Sentiment + Time-IC

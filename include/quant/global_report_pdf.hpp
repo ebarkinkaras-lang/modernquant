@@ -128,18 +128,18 @@ public:
         (rep.yield_curve.ten_year_yield - rep.yield_curve.three_month_yield) *
         10000.0;
 
-    // Fetch 1Y historical OHLCV for benchmarks + global drivers in bounded async pool
+    // Fetch 2Y historical OHLCV for benchmarks + global drivers in bounded async pool
     struct FetchReq {
       std::string symbol;
       std::string range;
     };
     const std::vector<FetchReq> reqs = {
-        {"SPY", "1y"},       {"QQQ", "1y"},      {"IWM", "1y"},
-        {"^GDAXI", "1y"},    {"XU100.IS", "1y"}, {"^TNX", "1y"},
-        {"^IRX", "1y"},      {"^VIX", "1y"},     {"DX-Y.NYB", "1y"},
-        {"EURUSD=X", "1y"},  {"BZ=F", "1y"},     {"GC=F", "1y"},
-        {"HG=F", "1y"},      {"TRY=X", "1y"},    {"EURTRY=X", "1y"},
-        {"BTC-USD", "1y"},
+        {"SPY", "2y"},       {"QQQ", "2y"},      {"IWM", "2y"},
+        {"^GDAXI", "2y"},    {"XU100.IS", "2y"}, {"^TNX", "2y"},
+        {"^IRX", "2y"},      {"^VIX", "2y"},     {"DX-Y.NYB", "2y"},
+        {"EURUSD=X", "2y"},  {"BZ=F", "2y"},     {"GC=F", "2y"},
+        {"HG=F", "2y"},      {"TRY=X", "2y"},    {"EURTRY=X", "2y"},
+        {"BTC-USD", "2y"},
     };
     std::vector<RealTimeAssetData> fetched(reqs.size());
     std::atomic<size_t> next_i{0};

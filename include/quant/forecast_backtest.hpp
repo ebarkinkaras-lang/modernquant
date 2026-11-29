@@ -59,8 +59,11 @@ struct ForecastBacktestReport {
     // Net Strategy PnL (after 10 bps one-way transaction cost) vs Buy & Hold
     double transaction_cost_bps{10.0};
     double strategy_return_pct{0.0};
+    double strategy_with_cash_yield_pct{0.0}; // Same trades + currency-matched T-Bill/Bund/PPF yield on idle cash
+    double cash_yield_annual_pct{0.0};
     double buy_and_hold_return_pct{0.0};
     double strategy_sharpe{0.0};
+    double buy_and_hold_sharpe{0.0};
     double strategy_max_drawdown_pct{0.0};
     double buy_and_hold_max_drawdown_pct{0.0};
     int total_trades{0};
@@ -118,9 +121,21 @@ public:
         // Net Strategy PnL with 10 bps (0.10%) one-way execution cost
         constexpr double kOneWayFee = 0.0010;
         double capital = 100000.0;
+        double capital_rf = 100000.0;
         double peak_capital = capital;
         double max_dd = 0.0;
         std::vector<double> daily_strat_rets;
+        std::vector<double> daily_bh_rets;
+
+        // Currency-matched risk-free yield on idle cash (only used for secondary telemetry line)
+        double rf_ann = 0.0415; // Default USD T-Bill baseline
+        if (data.symbol.ends_with(".IS") || data.symbol.ends_with(".TL") || data.currency_code == "TRY") {
+            rf_ann = 0.400; // TRY PPF baseline
+        } else if (data.symbol.ends_with(".DE") || data.currency_code == "EUR") {
+            rf_ann = 0.0265; // EUR Bund baseline
+        }
+        const double rf_daily = rf_ann / 252.0;
+        rep.cash_yield_annual_pct = rf_ann * 100.0;
 
         bool in_position = false;
         double pos_weight = 0.0;
@@ -128,40 +143,26 @@ public:
         int trades = 0;
         int win_trades = 0;
 
-        // Buy & Hold benchmark over exact identical evaluation window [window .. N - h_step]
+        // Buy & Hold benchmark over exact full post-warmup trading window [window .. N - 1]
         const size_t eval_end = N - h_step;
         double bnh_start = prices[window];
         double bnh_peak = bnh_start;
         double bnh_max_dd = 0.0;
-        for (size_t i = window; i <= eval_end; ++i) {
+        for (size_t i = window; i < N; ++i) {
             bnh_peak = std::max(bnh_peak, prices[i]);
             if (bnh_peak > 0.0) {
                 bnh_max_dd = std::max(bnh_max_dd, (bnh_peak - prices[i]) / bnh_peak);
             }
         }
         if (bnh_start > 0.0) {
-            rep.buy_and_hold_return_pct = ((prices[eval_end] - bnh_start) / bnh_start) * 100.0;
+            rep.buy_and_hold_return_pct = ((prices[N - 1] - bnh_start) / bnh_start) * 100.0;
         }
         rep.buy_and_hold_max_drawdown_pct = bnh_max_dd * 100.0;
 
-        const bool is_crypto = (data.instrument_type == "CRYPTOCURRENCY")
-            || (data.symbol.find("-USD") != std::string::npos)
-            || (data.symbol.find("-EUR") != std::string::npos);
-        const bool is_fx = (data.instrument_type == "CURRENCY")
-            || (data.symbol.find("=X") != std::string::npos);
-        const bool is_commodity = data.is_synthetic_metal
-            || (data.instrument_type == "FUTURE")
-            || (data.instrument_type == "COMMODITY")
-            || data.symbol.ends_with("=F")
-            || (data.symbol.find("GRAM-") != std::string::npos)
-            || (data.symbol.find("ALTIN") != std::string::npos)
-            || (data.symbol.find("GUMUS") != std::string::npos);
-        const bool is_macro_trend = is_crypto || is_fx || is_commodity;
-        const double base_alloc = is_macro_trend ? 0.50 : 0.65;
-
         // Causal Walk-Forward Loop (strictly zero look-ahead: slice [t - lookback .. t])
+        // Strategy PnL trades full [window .. N - 1], while h_step forecast grading runs on resolved [window .. eval_end - 1].
         const size_t slice_cap = 320; // 320 causal bars enable Empirical Bayes IC estimation (~250 trailing pairs) + VR(5)
-        for (size_t t = window; t < eval_end; ++t) {
+        for (size_t t = window; t < N - 1; ++t) {
             double p_t = prices[t];
             if (p_t <= 0.0) continue;
 
@@ -201,53 +202,81 @@ public:
             // Call exact live price/volume engine (has_live_news = false on historical bars)
             auto fc = QuantForecastEngine::forecast_for_trading_days(sub, rep.horizon_days, 0.0, false, nullptr);
 
-            double p_actual = prices[t + h_step];
-            if (p_actual <= 0.0) continue;
+            if (t < eval_end) {
+                double p_actual = prices[t + h_step];
+                if (p_actual > 0.0) {
+                    double actual_ret = (p_actual - p_t) / p_t;
+                    total_preds++;
+                    if (actual_ret > 0.0) up_days_count++;
 
-            double actual_ret = (p_actual - p_t) / p_t;
-            total_preds++;
-            if (actual_ret > 0.0) up_days_count++;
+                    // Strict directional hit (no neutral freebie!)
+                    bool pred_up = (fc.expected_return_pct >= 0.0);
+                    bool dir_hit = (pred_up && actual_ret >= 0.0) || (!pred_up && actual_ret < 0.0);
+                    if (dir_hit) hit_count++;
 
-            // Strict directional hit (no neutral freebie!)
-            bool pred_up = (fc.expected_return_pct >= 0.0);
-            bool dir_hit = (pred_up && actual_ret >= 0.0) || (!pred_up && actual_ret < 0.0);
-            if (dir_hit) hit_count++;
+                    // Active conviction subset (|quant_score| >= 0.10)
+                    if (std::abs(fc.quant_score) >= 0.10) {
+                        active_preds++;
+                        if ((fc.quant_score > 0.0 && actual_ret > 0.0) || (fc.quant_score < 0.0 && actual_ret < 0.0)) {
+                            active_hits++;
+                        }
+                    }
 
-            // Active conviction subset (|quant_score| >= 0.10)
-            if (std::abs(fc.quant_score) >= 0.10) {
-                active_preds++;
-                if ((fc.quant_score > 0.0 && actual_ret > 0.0) || (fc.quant_score < 0.0 && actual_ret < 0.0)) {
-                    active_hits++;
+                    // Independent non-overlapping horizon blocks (every h_step bars)
+                    if (((t - window) % h_step) == 0) {
+                        non_overlap_blocks++;
+                        if (dir_hit) non_overlap_hits++;
+                    }
+
+                    bool in_band = (p_actual >= fc.bear_support && p_actual <= fc.bull_target);
+                    if (in_band) in_band_count++;
+
+                    total_abs_error += std::abs((fc.target_price - p_actual) / p_actual) * 100.0;
+                    total_rw_abs_error += std::abs((p_t - p_actual) / p_actual) * 100.0;
+
+                    // Record last 5 independent (non-overlapping, h_step-spaced) test windows
+                    const size_t dist = (eval_end - 1) - t;
+                    if ((dist % h_step) == 0 && (dist / h_step) < 5) {
+                        SampleForecastRecord srec;
+                        srec.bar_index = static_cast<int>(eval_end - t);
+                        srec.spot_at_forecast = p_t;
+                        srec.predicted_target = fc.target_price;
+                        srec.bull_band = fc.bull_target;
+                        srec.bear_band = fc.bear_support;
+                        srec.predicted_direction = (fc.quant_score >= 0.10)
+                            ? I18n::tr("YUKARI", "BULL", "AUF")
+                            : ((fc.quant_score <= -0.10) ? I18n::tr("AŞAĞI", "BEAR", "AB") : I18n::tr("DENGELİ", "FLAT", "NEUT"));
+                        srec.actual_price_at_horizon = p_actual;
+                        srec.actual_return_pct = actual_ret * 100.0;
+                        srec.is_direction_hit = dir_hit;
+                        srec.is_in_band = in_band;
+                        rep.recent_samples.push_back(srec);
+                    }
                 }
             }
 
-            // Independent non-overlapping horizon blocks (every h_step bars)
-            if (((t - window) % h_step) == 0) {
-                non_overlap_blocks++;
-                if (dir_hit) non_overlap_hits++;
+            // Clean Schmitt-Trigger Hysteresis Execution with 10 bps One-Way Fee
+            double desired_w = pos_weight;
+            if (t == window) {
+                desired_w = (fc.quant_score >= 0.0) ? 1.0 : 0.0;
+            } else if (pos_weight < 0.05) {
+                if (fc.quant_score >= 0.10) desired_w = 1.0;
+            } else {
+                if (fc.quant_score <= -0.16) desired_w = 0.0;
             }
-
-            bool in_band = (p_actual >= fc.bear_support && p_actual <= fc.bull_target);
-            if (in_band) in_band_count++;
-
-            total_abs_error += std::abs((fc.target_price - p_actual) / p_actual) * 100.0;
-            total_rw_abs_error += std::abs((p_t - p_actual) / p_actual) * 100.0;
-
-            // Continuous Conviction-Weighted Execution with Cash Exit on Bearish Conviction & 10 bps One-Way Fee
-            double desired_w = std::clamp(base_alloc + 1.45 * fc.quant_score, 0.0, 1.0);
-            if (fc.quant_score <= -0.15) desired_w = 0.0;
             const double delta_w = std::abs(desired_w - pos_weight);
             double fee_drag = 0.0;
-            const bool entering_from_flat = (pos_weight == 0.0 && desired_w >= 0.25);
-            const bool exiting_to_flat = (pos_weight > 0.0 && desired_w <= 0.05);
+            const bool entering_from_flat = (!in_position && desired_w >= 0.50);
+            const bool exiting_to_flat = (in_position && desired_w < 0.05);
             if (entering_from_flat || exiting_to_flat || delta_w >= 0.25) {
                 fee_drag = delta_w * kOneWayFee;
                 capital *= (1.0 - fee_drag);
-                if (!in_position && desired_w >= 0.25) {
+                capital_rf *= (1.0 - fee_drag);
+                if (entering_from_flat) {
                     in_position = true;
                     entry_capital = capital;
                     trades++;
-                } else if (in_position && desired_w < 0.20) {
+                } else if (exiting_to_flat) {
                     in_position = false;
                     if (capital > entry_capital) win_trades++;
                 }
@@ -255,38 +284,24 @@ public:
             }
 
             double next_bar_ret = (prices[t + 1] - p_t) / p_t;
+            daily_bh_rets.push_back(next_bar_ret);
             double net_daily_ret = pos_weight * next_bar_ret;
             // Include fee impact in daily strategy return series for honest Sharpe calculation
             double total_step_ret = (1.0 - fee_drag) * (1.0 + net_daily_ret) - 1.0;
             daily_strat_rets.push_back(total_step_ret);
 
             capital *= (1.0 + net_daily_ret);
+            capital_rf *= (1.0 + net_daily_ret + (1.0 - pos_weight) * rf_daily);
             peak_capital = std::max(peak_capital, capital);
             if (peak_capital > 0.0) {
                 max_dd = std::max(max_dd, (peak_capital - capital) / peak_capital);
-            }
-
-            if (t + 5 >= eval_end) {
-                SampleForecastRecord srec;
-                srec.bar_index = static_cast<int>(eval_end - t);
-                srec.spot_at_forecast = p_t;
-                srec.predicted_target = fc.target_price;
-                srec.bull_band = fc.bull_target;
-                srec.bear_band = fc.bear_support;
-                srec.predicted_direction = (fc.quant_score >= 0.10)
-                    ? I18n::tr("YUKARI", "BULL", "AUF")
-                    : ((fc.quant_score <= -0.10) ? I18n::tr("AŞAĞI", "BEAR", "AB") : I18n::tr("DENGELİ", "FLAT", "NEUT"));
-                srec.actual_price_at_horizon = p_actual;
-                srec.actual_return_pct = actual_ret * 100.0;
-                srec.is_direction_hit = dir_hit;
-                srec.is_in_band = in_band;
-                rep.recent_samples.push_back(srec);
             }
         }
 
         // Close any still-open exposure at the end of the evaluation window (with exit fee)
         if (pos_weight > 0.0) {
             capital *= (1.0 - pos_weight * kOneWayFee);
+            capital_rf *= (1.0 - pos_weight * kOneWayFee);
             if (in_position) {
                 if (capital > entry_capital) win_trades++;
                 in_position = false;
@@ -321,18 +336,22 @@ public:
         rep.random_walk_mape_pct = (total_preds > 0) ? (total_rw_abs_error / total_preds) : 0.0;
 
         rep.strategy_return_pct = ((capital - 100000.0) / 100000.0) * 100.0;
+        rep.strategy_with_cash_yield_pct = ((capital_rf - 100000.0) / 100000.0) * 100.0;
         rep.strategy_max_drawdown_pct = max_dd * 100.0;
         rep.total_trades = trades;
         rep.win_trades = win_trades;
         rep.trade_win_rate_pct = (trades > 0) ? (100.0 * win_trades / trades) : 0.0;
 
-        if (daily_strat_rets.size() > 2) {
-            double mean_r = std::accumulate(daily_strat_rets.begin(), daily_strat_rets.end(), 0.0) / daily_strat_rets.size();
+        auto calc_sharpe = [](const std::vector<double>& rets) -> double {
+            if (rets.size() <= 2) return 0.0;
+            double mean_r = std::accumulate(rets.begin(), rets.end(), 0.0) / static_cast<double>(rets.size());
             double sq_r = 0.0;
-            for (double r : daily_strat_rets) sq_r += (r - mean_r) * (r - mean_r);
-            double std_r = std::sqrt(sq_r / (daily_strat_rets.size() - 1));
-            rep.strategy_sharpe = (std_r > 1e-8) ? ((mean_r / std_r) * std::sqrt(252.0)) : 0.0;
-        }
+            for (double r : rets) sq_r += (r - mean_r) * (r - mean_r);
+            double std_r = std::sqrt(sq_r / static_cast<double>(rets.size() - 1));
+            return (std_r > 1e-8) ? ((mean_r / std_r) * std::sqrt(252.0)) : 0.0;
+        };
+        rep.strategy_sharpe = calc_sharpe(daily_strat_rets);
+        rep.buy_and_hold_sharpe = calc_sharpe(daily_bh_rets);
 
         return rep;
     }
@@ -402,9 +421,11 @@ public:
                   << std::format("   2. NET SİNYAL STRATEJİSİ ({:.0f} bps Komisyon/Kayma Dahil) vs AL VE TUT:\n", rep.transaction_cost_bps)
                   << pal.reset_code;
         std::string strat_color = (rep.strategy_return_pct >= rep.buy_and_hold_return_pct) ? pal.green_rgb : pal.base_rgb;
-        std::cout << std::format("   • Net Model Strateji Getirisi   : {}{:+6.2f}%{}\n", strat_color, rep.strategy_return_pct, pal.reset_code);
-        std::cout << std::format("   • Al ve Tut (Buy & Hold)        : {:+6.2f}%\n", rep.buy_and_hold_return_pct);
-        std::cout << std::format("   • Yıllıklandırılmış Sharpe      : {:.2f}\n", rep.strategy_sharpe);
+        std::string rf_color = (rep.strategy_with_cash_yield_pct >= rep.buy_and_hold_return_pct) ? pal.green_rgb : pal.base_rgb;
+        std::cout << std::format("   • Net Model Strateji (Saf Zamanlama) : {}{:+6.2f}%{} (Boşta Nakit %0)\n", strat_color, rep.strategy_return_pct, pal.reset_code);
+        std::cout << std::format("   • Nakit Getirisi Dahil Toplam        : {}{:+6.2f}%{} (Nakit Payı ~%{:.1f}/yıl T-Bill/PPF)\n", rf_color, rep.strategy_with_cash_yield_pct, pal.reset_code, rep.cash_yield_annual_pct);
+        std::cout << std::format("   • Al ve Tut (Buy & Hold)             : {:+6.2f}%\n", rep.buy_and_hold_return_pct);
+        std::cout << std::format("   • Yıllıklandırılmış Sharpe           : {:.2f}  (Buy & Hold Sharpe: {:.2f})\n", rep.strategy_sharpe, rep.buy_and_hold_sharpe);
         std::cout << std::format("   • Maksimum Gerileme (Max DD)    : %{:.1f}  (Buy & Hold Max DD: %{:.1f})\n",
                                  rep.strategy_max_drawdown_pct, rep.buy_and_hold_max_drawdown_pct);
         std::cout << std::format("   • Kapanmış İşlem Başarısı       : %{:.1f}  ({}/{} Net Kârlı Pozisyon)\n",
@@ -412,7 +433,13 @@ public:
 
         std::cout << pal.glow_rgb;
         std::cout << "╟──────────────────────────────────────────────────────────────────────────────╢\n";
-        std::cout << "║ SON 5 TEST PENCERESİNİN GERÇEKLEŞEN SOMUT KARŞILAŞTIRMASI                     ║\n";
+        std::string samp_hdr = I18n::tr(
+            "║ SON 5 BAĞIMSIZ (ÖRTÜŞMEYEN) TEST PENCERESİ KARŞILAŞTIRMASI",
+            "║ LAST 5 INDEPENDENT (NON-OVERLAPPING) TEST WINDOWS",
+            "║ LETZTE 5 UNABHÄNGIGE (NICHT ÜBERLAPPENDE) TESTFENSTER"
+        );
+        int spad = std::max(0, 79 - ThemeEngine::utf8_visible_length(samp_hdr));
+        std::cout << samp_hdr << std::string(static_cast<size_t>(spad), ' ') << "║\n";
         std::cout << "╟──────────────────────────────────────────────────────────────────────────────╢\n";
         std::cout << "║ BAR   SPOT       YÖN       HEDEF     GERÇEK    DEĞİŞİM  YÖN SONUÇ  ±1σ BANDI ║\n";
         std::cout << "╟──────────────────────────────────────────────────────────────────────────────╢\n";

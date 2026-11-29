@@ -554,6 +554,9 @@ public:
                                              CrossSectionalConfig cfg,
                                              const std::unordered_map<std::string, double>* asset_sentiments = nullptr) {
         CrossSectionalReport rep;
+        // Historical walk-forward has no point-in-time news archive: enforce zero static sentiment leakage
+        (void)asset_sentiments;
+        cfg.use_live_sentiment = false;
         rep.config = cfg;
 
         // 1. Clean Equity Universe Hygiene (strip ETFs, warrants, short series)
@@ -577,6 +580,9 @@ public:
         cfg.top_n = std::clamp(cfg.top_n, 1, std::max(1, static_cast<int>(universe.size()) / 2));
         cfg.horizon_days = std::clamp(cfg.horizon_days, 1, 21);
         cfg.rebalance_days = std::clamp(cfg.rebalance_days, 1, 21);
+        // Historical walk-forward has no point-in-time news archive: enforce zero static sentiment leakage
+        (void)asset_sentiments;
+        cfg.use_live_sentiment = false;
         rep.config = cfg;
 
         // 2. Date Alignment Index: day_key -> bar_index for each asset
@@ -651,13 +657,6 @@ public:
 
                 double sent = 0.0;
                 bool has_news = false;
-                if (cfg.use_live_sentiment && asset_sentiments != nullptr) {
-                    auto sit = asset_sentiments->find(d.symbol);
-                    if (sit != asset_sentiments->end()) {
-                        sent = sit->second;
-                        has_news = (std::abs(sent) > 1e-6);
-                    }
-                }
                 auto fc = QuantForecastEngine::forecast_for_trading_days(sub, cfg.horizon_days, sent, has_news);
 
                 PanelObs po;
@@ -685,9 +684,9 @@ public:
         double sum_pv_corr = 0.0, sum_abspv_corr = 0.0, sum_hv_ic = 0.0;
         int n_hv_days = 0;
 
-        std::vector<double> global_pred, global_ret;
+        std::vector<double> global_pred, global_score, global_ret;
         std::vector<int> global_ytrue_cls, global_ypred_cls;
-        std::vector<std::vector<double>> stock_preds(n_assets), stock_rets(n_assets);
+        std::vector<std::vector<double>> stock_preds(n_assets), stock_scores(n_assets), stock_rets(n_assets);
         std::vector<std::vector<int>> stock_ytrue(n_assets), stock_ypred(n_assets);
 
         auto to_cls = [&](double r) -> int {
@@ -695,43 +694,50 @@ public:
             if (r < -cfg.neutral_band_ret) return -1;
             return 0;
         };
+        auto to_pred_cls = [](const PanelObs& o) -> int {
+            if (o.quant_score >= 0.10) return 1;
+            if (o.quant_score <= -0.10) return -1;
+            return 0;
+        };
 
         for (size_t d_i = 0; d_i < panel.size(); ++d_i) {
             const auto& sl = panel[d_i];
-            std::vector<double> preds, rets, vols, abs_preds;
-            preds.reserve(sl.obs.size());
+            std::vector<double> scores, rets, vols, abs_scores;
+            scores.reserve(sl.obs.size());
             rets.reserve(sl.obs.size());
             vols.reserve(sl.obs.size());
-            abs_preds.reserve(sl.obs.size());
+            abs_scores.reserve(sl.obs.size());
 
             for (const auto& o : sl.obs) {
-                preds.push_back(o.pred_ret);
+                scores.push_back(o.quant_score);
                 rets.push_back(o.fwd_ret_h);
                 vols.push_back(o.vol_20d);
-                abs_preds.push_back(std::abs(o.pred_ret));
+                abs_scores.push_back(std::abs(o.quant_score));
 
                 global_pred.push_back(o.pred_ret);
+                global_score.push_back(o.quant_score);
                 global_ret.push_back(o.fwd_ret_h);
                 global_ytrue_cls.push_back(to_cls(o.fwd_ret_h));
-                global_ypred_cls.push_back(to_cls(o.pred_ret));
+                global_ypred_cls.push_back(to_pred_cls(o));
 
                 stock_preds[o.asset_idx].push_back(o.pred_ret);
+                stock_scores[o.asset_idx].push_back(o.quant_score);
                 stock_rets[o.asset_idx].push_back(o.fwd_ret_h);
                 stock_ytrue[o.asset_idx].push_back(to_cls(o.fwd_ret_h));
-                stock_ypred[o.asset_idx].push_back(to_cls(o.pred_ret));
+                stock_ypred[o.asset_idx].push_back(to_pred_cls(o));
             }
 
             DailyCrossSectionalIC dic;
             dic.day_key = sl.day_key;
             dic.date_str = sl.date_str;
             dic.n_stocks = static_cast<int>(sl.obs.size());
-            dic.ic = spearman_rank_ic(preds, rets);
+            dic.ic = spearman_rank_ic(scores, rets);
 
-            // Top-Bottom Quantile Spread (Q5 - Q1)
+            // Top-Bottom Quantile Spread (Q5 - Q1) ranked by vol-normalized quant_score
             std::vector<size_t> rank_ord(sl.obs.size());
             std::iota(rank_ord.begin(), rank_ord.end(), 0);
             std::sort(rank_ord.begin(), rank_ord.end(), [&](size_t a, size_t b) {
-                return sl.obs[a].pred_ret > sl.obs[b].pred_ret;
+                return sl.obs[a].quant_score > sl.obs[b].quant_score;
             });
             const size_t q_cnt = std::max<size_t>(1, static_cast<size_t>(std::llround(sl.obs.size() * cfg.top_pct)));
             double top_sum = 0.0, bot_sum = 0.0;
@@ -743,8 +749,8 @@ public:
             cum_spread += dic.q_spread;
             dic.cumulative_spread = cum_spread;
 
-            dic.pred_vol_corr = spearman_rank_ic(preds, vols);
-            dic.abs_pred_vol_corr = spearman_rank_ic(abs_preds, vols);
+            dic.pred_vol_corr = spearman_rank_ic(scores, vols);
+            dic.abs_pred_vol_corr = spearman_rank_ic(abs_scores, vols);
             sum_pv_corr += dic.pred_vol_corr;
             sum_abspv_corr += dic.abs_pred_vol_corr;
 
@@ -755,7 +761,7 @@ public:
             std::vector<double> hv_p, hv_r;
             for (size_t k = 0; k < sl.obs.size(); ++k) {
                 if (vols[k] >= med_vol) {
-                    hv_p.push_back(preds[k]);
+                    hv_p.push_back(scores[k]);
                     hv_r.push_back(rets[k]);
                 }
             }
@@ -795,8 +801,8 @@ public:
         rep.ic_std = std::sqrt(ic_var / std::max(1.0, n_days_d - 1.0));
         rep.ic_ir = (rep.ic_std > 1e-9) ? (rep.mean_cs_ic / rep.ic_std) : 0.0;
 
-        rep.global_wf_ic = spearman_rank_ic(global_pred, global_ret);
-        rep.global_clf = compute_classification_metrics(global_ytrue_cls, global_ypred_cls, &global_ret, &global_pred);
+        rep.global_wf_ic = spearman_rank_ic(global_score, global_ret);
+        rep.global_clf = compute_classification_metrics(global_ytrue_cls, global_ypred_cls, &global_ret, &global_score);
         {
             double sse = 0.0, sst = 0.0;
             double mean_y = std::accumulate(global_ret.begin(), global_ret.end(), 0.0) / static_cast<double>(global_ret.size());
@@ -958,14 +964,14 @@ public:
         std::vector<std::vector<double>> topn_asset_contribs;
         std::vector<int> topn_pick_counts;
 
-        // S1: Model Top-N
+        // S1: Model Top-N (ranked by volatility-normalized quant_score)
         auto s_model_topn = sim_strategy(
             std::format("QuantForecast Top-{}", cfg.top_n), true,
             [&](const DateSlice& sl, size_t) {
                 std::vector<size_t> ord(sl.obs.size());
                 std::iota(ord.begin(), ord.end(), 0);
                 std::sort(ord.begin(), ord.end(), [&](size_t a, size_t b) {
-                    return sl.obs[a].pred_ret > sl.obs[b].pred_ret;
+                    return sl.obs[a].quant_score > sl.obs[b].quant_score;
                 });
                 size_t k = std::min<size_t>(static_cast<size_t>(cfg.top_n), ord.size());
                 std::unordered_map<size_t, double> w;
@@ -981,7 +987,7 @@ public:
                 std::vector<size_t> ord(sl.obs.size());
                 std::iota(ord.begin(), ord.end(), 0);
                 std::sort(ord.begin(), ord.end(), [&](size_t a, size_t b) {
-                    return sl.obs[a].pred_ret > sl.obs[b].pred_ret;
+                    return sl.obs[a].quant_score > sl.obs[b].quant_score;
                 });
                 size_t k = std::max<size_t>(1, static_cast<size_t>(std::llround(sl.obs.size() * cfg.top_pct)));
                 std::unordered_map<size_t, double> w;
@@ -997,7 +1003,7 @@ public:
                 std::vector<size_t> ord(sl.obs.size());
                 std::iota(ord.begin(), ord.end(), 0);
                 std::sort(ord.begin(), ord.end(), [&](size_t a, size_t b) {
-                    return sl.obs[a].pred_ret > sl.obs[b].pred_ret;
+                    return sl.obs[a].quant_score > sl.obs[b].quant_score;
                 });
                 size_t k = std::max<size_t>(1, static_cast<size_t>(std::llround(sl.obs.size() * cfg.top_pct)));
                 std::unordered_map<size_t, double> w;
@@ -1068,7 +1074,7 @@ public:
                     std::vector<size_t> ord(sl.obs.size());
                     std::iota(ord.begin(), ord.end(), 0);
                     std::sort(ord.begin(), ord.end(), [&](size_t a, size_t b) {
-                        return sl.obs[a].pred_ret > sl.obs[b].pred_ret;
+                        return sl.obs[a].quant_score > sl.obs[b].quant_score;
                     });
                     size_t pool = std::min<size_t>(std::max<size_t>(static_cast<size_t>(cfg.top_n) * 2, 2), ord.size());
                     std::shuffle(ord.begin(), ord.begin() + static_cast<std::ptrdiff_t>(pool), rng);
@@ -1198,8 +1204,8 @@ public:
             sr.n_samples = stock_rets[a].size();
             if (sr.n_samples < 5) continue;
 
-            sr.ic = spearman_rank_ic(stock_preds[a], stock_rets[a]);
-            auto cm = compute_classification_metrics(stock_ytrue[a], stock_ypred[a], &stock_rets[a], &stock_preds[a]);
+            sr.ic = spearman_rank_ic(stock_scores[a], stock_rets[a]);
+            auto cm = compute_classification_metrics(stock_ytrue[a], stock_ypred[a], &stock_rets[a], &stock_scores[a]);
             sr.directional_accuracy = cm.accuracy;
             sr.dir_hit_rate_ex_neutral = cm.dir_hit_rate_ex_neutral;
             sr.zero_rule = cm.zero_rule;
@@ -1304,8 +1310,8 @@ public:
                 fq += rep.daily_ic_series[d_i].q_spread;
                 for (const auto& o : panel[d_i].obs) {
                     fyt.push_back(to_cls(o.fwd_ret_h));
-                    fyp.push_back(to_cls(o.pred_ret));
-                    fpr.push_back(o.pred_ret);
+                    fyp.push_back(to_pred_cls(o));
+                    fpr.push_back(o.quant_score);
                     frt.push_back(o.fwd_ret_h);
                 }
             }
@@ -1324,7 +1330,7 @@ public:
 
         // 8. Pre-Deployment Diagnostic Suite
         rep.diagnostics = run_diagnostic_sanity_checks(&universe.front());
-        rep.diagnostics.signal_quality = evaluate_signal_quality(global_pred, global_ret);
+        rep.diagnostics.signal_quality = evaluate_signal_quality(global_score, global_ret);
 
         rep.valid = true;
         return rep;
@@ -1346,7 +1352,8 @@ public:
 
         auto tickers = QuantOpportunityScanner::get_universe_tickers(region, true);
         std::vector<RealTimeAssetData> assets(tickers.size());
-        std::vector<double> sents(tickers.size(), 0.0);
+        (void)include_live_sentiment; // Historical walk-forward uses price/volume strictly causally
+        cfg.use_live_sentiment = false;
         std::atomic<size_t> next_i{0};
         const size_t workers_n = std::min<size_t>(4, tickers.size());
         std::vector<std::future<void>> pool;
@@ -1357,16 +1364,11 @@ public:
                     size_t i = next_i.fetch_add(1, std::memory_order_relaxed);
                     if (i >= tickers.size()) break;
                     assets[i] = client.fetch_asset(tickers[i], range);
-                    if (include_live_sentiment && !assets[i].symbol.empty()) {
-                        auto prof = NewsSentimentEngine::get_asset_sentiment(assets[i].symbol, assets[i].long_name, client);
-                        sents[i] = prof.sentiment_score;
-                    }
                 }
             }));
         }
         for (auto& f : pool) f.get();
 
-        std::unordered_map<std::string, double> sent_map;
         std::vector<RealTimeAssetData> valid_assets;
         bool any_live = false;
         for (const auto& a : assets) {
@@ -1376,7 +1378,6 @@ public:
             if (assets[i].historical_prices.size() < 75) continue;
             if (any_live && !assets[i].is_live) continue;
             valid_assets.push_back(assets[i]);
-            sent_map[assets[i].symbol] = sents[i];
         }
 
         if (cfg.experiment_name.empty()) {
@@ -1393,7 +1394,7 @@ public:
                                               tm_now.tm_hour, tm_now.tm_min, tm_now.tm_sec);
         }
 
-        auto rep = run_backtest(valid_assets, cfg, &sent_map);
+        auto rep = run_backtest(valid_assets, cfg, nullptr);
         if (rep.valid) {
             export_report(rep, &valid_assets);
         }

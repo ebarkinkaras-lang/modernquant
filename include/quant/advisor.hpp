@@ -1,5 +1,6 @@
 #pragma once
 
+#include "data_quality.hpp"
 #include "theme_engine.hpp"
 #include "live_market_data.hpp"
 #include "black_scholes.hpp"
@@ -321,7 +322,10 @@ private:
         RealTimeAssetData data;
         FundamentalProfile fund;
         AssetSentimentProfile sent;
+        ForecastResult fc_21d;
         ForecastResult fc_63d;
+        double q_consensus{0.0};
+        bool has_neg_shock{false};
         double raw_factor_weight{0.0};
     };
 
@@ -345,7 +349,9 @@ private:
                 {"ASELS.IS", "Aselsan Elektronik"},
                 {"TUPRS.IS", "Tüpraş Türkiye Petrol Rafinerileri"},
                 {"BIMAS.IS", "BİM Birleşik Mağazalar"},
-                {"FROTO.IS", "Ford Otomotiv Sanayi"}
+                {"FROTO.IS", "Ford Otomotiv Sanayi"},
+                {"ENKAI.IS", "Enka İnşaat ve Sanayi"},
+                {"MGROS.IS", "Migros Ticaret"}
             };
             cash_ticker = "TL_PPF_MEVDUAT";
             cash_name = "TCMB Gecelik Para Piyasası Fonu / TL Mevduat";
@@ -357,7 +363,10 @@ private:
                 {"SAP.DE", "SAP SE (Kurumsal Bulut & AI)"},
                 {"SIE.DE", "Siemens AG (Endüstriyel Otomasyon & Enerji)"},
                 {"ALV.DE", "Allianz SE (Sigorta & Varlık Yönetimi)"},
-                {"RHM.DE", "Rheinmetall AG (Avrupa Savunma Sanayii)"}
+                {"RHM.DE", "Rheinmetall AG (Avrupa Savunma Sanayii)"},
+                {"MUV2.DE", "Munich Re (Reasürans & Sermaye Gücü)"},
+                {"DTE.DE", "Deutsche Telekom AG"},
+                {"IFX.DE", "Infineon Technologies AG"}
             };
             cash_ticker = "DE_BUND_CASH";
             cash_name = "Almanya Kısa Vadeli Devlet Tahvili (Bund) / Euro Para Piyasası";
@@ -371,10 +380,13 @@ private:
             rf_source = yc.is_live ? I18n::tr("CANLI ^IRX T-Bill", "LIVE ^IRX T-Bill", "LIVE ^IRX T-Bill")
                                    : I18n::tr("USD Varsayılan Baz", "USD Fallback Baseline", "USD-Fallback");
             universe = {
-                {"SPY",  "SPDR S&P 500 ETF Trust (Geniş ABD Endeksi)"},
-                {"MSFT", "Microsoft Corporation (Bulut & Kurumsal AI)"},
-                {"AAPL", "Apple Inc. (Ekosistem & Serbest Nakit Akışı)"},
-                {"NVDA", "NVIDIA Corporation (AI Veri Merkezi & GPU)"}
+                {"SPY",   "SPDR S&P 500 ETF Trust (Geniş ABD Endeksi)"},
+                {"MSFT",  "Microsoft Corporation (Bulut & Kurumsal AI)"},
+                {"AAPL",  "Apple Inc. (Ekosistem & Serbest Nakit Akışı)"},
+                {"NVDA",  "NVIDIA Corporation (AI Veri Merkezi & GPU)"},
+                {"AMZN",  "Amazon.com Inc. (AWS & E-Ticaret)"},
+                {"GOOGL", "Alphabet Inc. (Arama & Bulut AI)"},
+                {"JPM",   "JPMorgan Chase & Co. (ABD Bankacılık Lideri)"}
             };
             cash_ticker = "^IRX / SGOV";
             cash_name = "ABD 3-Aylık Hazine Bonosu (T-Bill / SGOV)";
@@ -392,13 +404,13 @@ private:
             cash_share = is_crisis ? 0.30 : 0.05;
         }
 
-        // Parallelized live 1-year OHLCV, Fundamentals (FAVÖK), News & 63-Trading-Day Forecast across candidates (Ch.3/6)
+        // Parallelized live 2-year OHLCV, Fundamentals (FAVÖK), Sticky News & 21d/63d Multi-Horizon Forecasts across candidates (Ch.3/6)
         std::vector<std::future<CandidateSlot>> slot_futs;
         slot_futs.reserve(universe.size());
         for (const auto& [sym, fname] : universe) {
             slot_futs.push_back(std::async(std::launch::async, [&, sym, fname]() -> CandidateSlot {
                 CandidateSlot s;
-                auto d = client.fetch_asset(sym, "1y");
+                auto d = client.fetch_asset(sym, "2y");
                 if (d.current_price <= 0.0) return s;
 
                 s.symbol = sym;
@@ -406,25 +418,44 @@ private:
                 s.data = std::move(d);
                 s.fund = FundamentalEngine::fetch_fundamentals(client, s.data);
                 s.sent = NewsSentimentEngine::get_asset_sentiment(sym, s.fallback_name, client);
+                s.fc_21d = QuantForecastEngine::forecast_for_trading_days(
+                    s.data, 21, s.sent.sentiment_score, s.sent.has_live_news, &s.fund, "", 0,
+                    has_live_yc ? &yc : nullptr, &s.sent
+                );
                 s.fc_63d = QuantForecastEngine::forecast_for_trading_days(
                     s.data, 63, s.sent.sentiment_score, s.sent.has_live_news, &s.fund, "", 0,
-                    has_live_yc ? &yc : nullptr
+                    has_live_yc ? &yc : nullptr, &s.sent
                 );
 
-                // Inverse-Volatility x (Momentum + FAVÖK Fundamental Quality) Score
+                s.q_consensus = 0.40 * s.fc_21d.quant_score + 0.60 * s.fc_63d.quant_score;
+                s.has_neg_shock = s.sent.has_live_news &&
+                    ((s.sent.is_event_shock && s.sent.sticky_sentiment_score <= -0.28) ||
+                     s.sent.sticky_sentiment_score <= -0.45);
+
+                // Inverse-Volatility x (Multi-Horizon Quant Consensus + FAVÖK Quality - Tail Risk) Score
                 double vol = std::clamp(s.data.annualized_volatility, 0.10, 0.85);
                 double inv_vol = 1.0 / vol;
-                double quality_tilt = 1.0
+                double tail_penalty = std::clamp(1.0 - 0.18 * std::max(0.0, s.fc_63d.downside_tail_mult - 1.15), 0.75, 1.0);
+                double quality_tilt = (1.0
                     + 0.35 * (s.fund.is_available ? s.fund.fundamental_score : 0.0)
-                    + 0.30 * s.fc_63d.quant_score;
-                if (s.fc_63d.quant_score < -0.15) quality_tilt *= 0.65;
-                if (risk == InvestorRisk::DüşükRisk_Koruma) {
-                    s.raw_factor_weight = (inv_vol * inv_vol) * std::clamp(quality_tilt, 0.35, 1.80);
-                } else if (risk == InvestorRisk::Dengeli_Büyüme) {
-                    s.raw_factor_weight = inv_vol * std::clamp(quality_tilt, 0.40, 1.90);
-                } else {
-                    s.raw_factor_weight = std::pow(inv_vol, 0.5) * std::clamp(quality_tilt + 0.25 * s.fc_63d.quant_score, 0.30, 2.20);
+                    + 0.35 * s.q_consensus) * tail_penalty;
+                if (s.has_neg_shock) {
+                    quality_tilt *= 0.20;
+                } else if (s.q_consensus < -0.15) {
+                    quality_tilt *= 0.55;
                 }
+                if (s.fc_21d.quant_score < -0.10 && s.fc_63d.quant_score < -0.10) {
+                    quality_tilt *= 0.75;
+                }
+
+                if (risk == InvestorRisk::DüşükRisk_Koruma) {
+                    s.raw_factor_weight = (inv_vol * inv_vol) * std::clamp(quality_tilt, 0.08, 1.80);
+                } else if (risk == InvestorRisk::Dengeli_Büyüme) {
+                    s.raw_factor_weight = inv_vol * std::clamp(quality_tilt, 0.08, 1.90);
+                } else {
+                    s.raw_factor_weight = std::pow(inv_vol, 0.5) * std::clamp(quality_tilt + 0.25 * s.q_consensus, 0.05, 2.20);
+                }
+                s.raw_factor_weight = std::max(0.05, s.raw_factor_weight);
                 return s;
             }));
         }
@@ -435,12 +466,14 @@ private:
             CandidateSlot s = fut.get();
             if (!s.symbol.empty() && s.data.current_price > 0.0) {
                 DataQualityDashboard::record_asset_quality(s.data, &s.fund);
+                DataQualityDashboard::record_news_fetch(s.data.symbol, s.sent.has_live_news, s.sent.headlines.size());
                 slots.push_back(std::move(s));
             }
         }
 
-        // Pick top 3-4 equities and normalize equity weights to (1 - cash_share)
+        // Demote event-shocked names, pick top 3-4 equities, and normalize weights
         std::sort(slots.begin(), slots.end(), [](const CandidateSlot& a, const CandidateSlot& b) {
+            if (a.has_neg_shock != b.has_neg_shock) return !a.has_neg_shock;
             return a.raw_factor_weight > b.raw_factor_weight;
         });
         size_t max_eq = (risk == InvestorRisk::DüşükRisk_Koruma) ? 3 : 4;
@@ -568,7 +601,10 @@ private:
             }
 
             double atr = (s.data.atr_14 > 0.0) ? s.data.atr_14 : (pos.spot_price * (eq_vols(i) / std::sqrt(252.0)) * 1.35);
-            double stop_dist = std::clamp(2.0 * atr, 0.035 * pos.spot_price, 0.12 * pos.spot_price);
+            double bear_dist = (s.fc_21d.bear_support > 0.0 && s.fc_21d.bear_support < pos.spot_price)
+                ? ((pos.spot_price - s.fc_21d.bear_support) * 0.80)
+                : (2.0 * atr);
+            double stop_dist = std::clamp(std::max(2.0 * atr, bear_dist), 0.035 * pos.spot_price, 0.14 * pos.spot_price);
             pos.stop_loss = pos.spot_price - stop_dist;
             pos.target_price = s.fc_63d.target_price;
 
@@ -584,25 +620,32 @@ private:
                 pos.headlines.push_back(std::format("\"{}\" ({}, {:+.2f})", h.title, h.publisher, h.polarity_score));
             }
 
-            if (is_crisis) {
+            if (s.has_neg_shock) {
+                pos.recommendation = I18n::tr("⚠️ OLAY ŞOKU / RİSK AZALT", "⚠️ EVENT SHOCK / REDUCE RISK", "⚠️ EREIGNISSCHOCK / RISIKO REDUZIEREN");
+            } else if (is_crisis) {
                 pos.recommendation = I18n::tr("KADEMELİ DİP TOPLAMA (DCA)", "STAGED DCA ACCUMULATION", "STUFENWEISER DCA-KAUF");
-            } else if (s.fc_63d.quant_score >= 0.25 && s.fund.fundamental_score >= 0.15) {
+            } else if (s.q_consensus >= 0.20 && s.fc_21d.quant_score >= 0.05 && s.fund.fundamental_score >= 0.15) {
                 pos.recommendation = I18n::tr("GÜÇLÜ AL / ANA ÇEKİRDEK", "STRONG BUY / CORE HOLDING", "STARKER KAUF / KERNPOSITION");
+            } else if (s.q_consensus <= -0.12) {
+                pos.recommendation = I18n::tr("NÖTR / SAVUNMACI İZLE", "NEUTRAL / DEFENSIVE HOLD", "NEUTRAL / DEFENSIV HALTEN");
             } else {
                 pos.recommendation = I18n::tr("KADEMELİ AL / PORTFÖY DENGESİ", "ACCUMULATE / BALANCED WEIGHT", "AKKUMULIEREN");
             }
 
             pos.rationale = I18n::tr(
-                std::format("Yıllık Vol: %{:.1f} │ 3-Ay Quant Skor: {:+.2f} │ {}. Ters-volatilite ve bilanço kalitesi çarpanıyla %{:.1f} ağırlık atandı.",
-                            eq_vols(i) * 100.0, s.fc_63d.quant_score,
+                std::format("Yıllık Vol: %{:.1f} │ 1A/3A Quant Skor: {:+.2f}/{:+.2f} │ 3A ±1σ Bant: [{:.2f}..{:.2f}] │ {}. Ters-volatilite ve temel kalite çarpanıyla %{:.1f} ağırlık atandı.",
+                            eq_vols(i) * 100.0, s.fc_21d.quant_score, s.fc_63d.quant_score,
+                            s.fc_63d.bear_support, s.fc_63d.bull_target,
                             s.fund.is_available ? ("Temel Not: " + s.fund.quality_grade) : "Endeks Çekirdeği",
                             pos.weight_pct),
-                std::format("Annual Vol: {:.1f}% │ 3M Quant Score: {:+.2f} │ {}. Assigned {:.1f}% via inverse-vol & fundamental quality tilt.",
-                            eq_vols(i) * 100.0, s.fc_63d.quant_score,
+                std::format("Annual Vol: {:.1f}% │ 1M/3M Quant Score: {:+.2f}/{:+.2f} │ 3M ±1σ Band: [{:.2f}..{:.2f}] │ {}. Assigned {:.1f}% via inverse-vol & fundamental quality tilt.",
+                            eq_vols(i) * 100.0, s.fc_21d.quant_score, s.fc_63d.quant_score,
+                            s.fc_63d.bear_support, s.fc_63d.bull_target,
                             s.fund.is_available ? ("Fund. Grade: " + s.fund.quality_grade) : "Core Basket",
                             pos.weight_pct),
-                std::format("Volatilität: {:.1f}% │ 3M-Score: {:+.2f} │ Gewicht {:.1f}% nach Inverse-Vol & Bilanzqualität.",
-                            eq_vols(i) * 100.0, s.fc_63d.quant_score, pos.weight_pct)
+                std::format("Volatilität: {:.1f}% │ 1M/3M-Score: {:+.2f}/{:+.2f} │ 3M ±1σ: [{:.2f}..{:.2f}] │ Gewicht {:.1f}%.",
+                            eq_vols(i) * 100.0, s.fc_21d.quant_score, s.fc_63d.quant_score,
+                            s.fc_63d.bear_support, s.fc_63d.bull_target, pos.weight_pct)
             );
 
             plan.positions.push_back(std::move(pos));

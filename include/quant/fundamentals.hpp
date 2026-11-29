@@ -332,6 +332,16 @@ if (is_bank_or_financial_(raw.symbol, raw.sector, raw.industry, raw)) {
 raw.fx_fin_to_trade =
     client.get_fx_rate(raw.financial_currency, raw.trading_currency);
 
+// 4. Guard against vendor 100x Kuruş/share-unit glitches before caching
+if (raw.fallback_market_cap_trade > 0.0 && raw.spot_price > 0.0) {
+  const double mcap_sh = raw.spot_price * raw.shares_outstanding;
+  if (raw.shares_outstanding <= 0.0 ||
+      mcap_sh > 3.0 * raw.fallback_market_cap_trade ||
+      mcap_sh < 0.33 * raw.fallback_market_cap_trade) {
+    raw.shares_outstanding = raw.fallback_market_cap_trade / raw.spot_price;
+  }
+}
+
 FundamentalProfile prof = compute_from_raw(raw);
 if (prof.is_available) {
   CachedRawFundamentals entry;
@@ -1154,9 +1164,18 @@ static bool parse_timeseries_json_(const std::string &json_str,
     raw.has_assets = true;
   }
 
-  double sh = 0.0;
-  if (latest("quarterlyOrdinarySharesNumber", sh) && sh > 0.0) {
-    raw.shares_outstanding = sh;
+  if (auto sh_it = series.find("quarterlyOrdinarySharesNumber");
+      sh_it != series.end() && !sh_it->second.empty()) {
+    const auto &sv = sh_it->second;
+    double sh = sv.back().val;
+    if (sv.size() >= 2) {
+      double prev_sh = sv[sv.size() - 2].val;
+      if (prev_sh > 0.0 && (sh > 20.0 * prev_sh || sh < 0.05 * prev_sh)) {
+        sh = prev_sh;
+      }
+    }
+    if (sh > 0.0)
+      raw.shares_outstanding = sh;
   }
 
   if (!detected_ccy.empty())
@@ -1254,9 +1273,12 @@ static bool parse_quote_summary_json_(const std::string &json_str,
       ks_it != r0.end() && ks_it->value().is_object()) {
     const auto &ks = ks_it->value().as_object();
     double sh = 0.0;
-    if (raw.shares_outstanding <= 0.0 && raw_num(ks, "sharesOutstanding", sh) &&
-        sh > 0.0) {
-      raw.shares_outstanding = sh;
+    if (raw_num(ks, "sharesOutstanding", sh) && sh > 0.0) {
+      if (raw.shares_outstanding <= 0.0 ||
+          raw.shares_outstanding > 3.0 * sh ||
+          raw.shares_outstanding < 0.33 * sh) {
+        raw.shares_outstanding = sh;
+      }
     }
   }
 
